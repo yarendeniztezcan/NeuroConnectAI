@@ -31,13 +31,47 @@ from neuroconnect.config import (
     RANDOM_SEED,
     ensure_dirs,
 )
+from neuroconnect.cnn import (
+    CNNConfig,
+    fit_predict_cnn_ensemble,
+    prepare_cnn_inputs,
+)
 from neuroconnect.features import extract_upper_triangle
 from neuroconnect.metrics import best_threshold, binary_metrics, corrected_resampled_ttest
 from neuroconnect.mlp import MLPv2Config, fit_predict_ensemble, select_top_k_edges
 from neuroconnect.preprocessing import fit_transform_features
 from neuroconnect.svm import LeakageSafeLinearSVM, SVMv2Config
 
-ALL_MODELS = ("SVM", "SVM_v2", "SVM_v2_site", "LogReg", "MLP", "MLP_v2", "MLP_v2_site", "MLP_v2_site_aug")
+ALL_MODELS = (
+    "SVM",
+    "SVM_v2",
+    "SVM_v2_site",
+    "LogReg",
+    "MLP",
+    "MLP_v2",
+    "MLP_v2_site",
+    "MLP_v2_site_aug",
+    "CNN",
+    "CNN_2D",
+    "BrainNetCNN",
+)
+
+
+def _fit_baseline_cnn(tf, x_tr, y_tr, x_va, y_va, x_te, seed):
+    """The original baseline 2D CNN on raw 200x200 matrices, as in ``train.py``."""
+    from neuroconnect.train import _build_cnn
+
+    tf.keras.utils.set_random_seed(seed)
+    model = _build_cnn(tf, n_rois=x_tr.shape[1])
+    model.compile(optimizer=tf.keras.optimizers.Adam(0.001), loss="binary_crossentropy")
+    model.fit(
+        x_tr, y_tr, validation_data=(x_va, y_va), epochs=100, batch_size=32, verbose=0,
+        callbacks=[tf.keras.callbacks.EarlyStopping(monitor="val_loss", patience=10,
+                                                    restore_best_weights=True)],
+    )
+    out = model.predict(x_va, verbose=0).ravel(), model.predict(x_te, verbose=0).ravel()
+    tf.keras.backend.clear_session()
+    return out
 
 
 def _fit_baseline_mlp(tf, x_tr, y_tr, x_va, y_va, x_te, seed):
@@ -69,15 +103,18 @@ def run_cv(
     models: tuple[str, ...] | None = None,
     reference: str = "SVM",
     mlp_v2_cfg: MLPv2Config | None = None,
+    cnn_cfg: CNNConfig | None = None,
     svm_v2_cfg: SVMv2Config | None = None,
+    prefix: str = "",
 ) -> pd.DataFrame:
     ensure_dirs(output_dir)
     if not dataset_path.exists():
         raise FileNotFoundError("Processed dataset not found. Run 'neuroconnect prepare' first.")
 
     data = np.load(dataset_path)
+    X_raw = data["X"]
     y = data["y"]
-    raw = extract_upper_triangle(data["X"])
+    raw = extract_upper_triangle(X_raw)
     sites = None
     if participants_path.exists():
         sites = pd.read_csv(participants_path)["SITE_ID"].to_numpy()
@@ -95,16 +132,17 @@ def run_cv(
     if skipped:
         print(f"Skipping (missing participants.csv or augmented.npz): {sorted(set(skipped))}")
     cfg = replace(mlp_v2_cfg or MLPv2Config(), n_members=n_members)
+    c_cfg = replace(cnn_cfg or CNNConfig(), n_members=n_members)
     svm_cfg = svm_v2_cfg or SVMv2Config(seed=seed)
 
-    need_tf = any(m.startswith("MLP") for m in wanted)
+    need_tf = any(m.startswith(("MLP", "CNN", "BrainNet")) for m in wanted)
     tf = None
     if need_tf:
         import tensorflow as tf  # noqa: F811
 
     splitter = RepeatedStratifiedKFold(n_splits=n_splits, n_repeats=n_repeats, random_state=seed)
     rows: list[dict] = []
-    folds_path = output_dir / "cv_folds.csv"
+    folds_path = output_dir / f"{prefix}cv_folds.csv"
     n_train_sizes = []
 
     for fold, (trv, te) in enumerate(splitter.split(raw, y)):
@@ -113,7 +151,9 @@ def run_cv(
         n_train_sizes.append(len(tr))
         fold_seed = seed + 100 * fold
 
-        need_plain = any(m in ("SVM", "LogReg", "MLP", "MLP_v2") for m in wanted)
+        need_plain = any(
+            m in ("SVM", "LogReg", "MLP", "MLP_v2", "CNN_2D", "BrainNetCNN") for m in wanted
+        )
         x_plain = fit_transform_features(raw, y, tr)[0] if need_plain else None
         x_site = aug_x = aug_y = None
         if sites is not None and any(m in ("MLP_v2_site", "MLP_v2_site_aug") for m in wanted):
@@ -159,6 +199,25 @@ def run_cv(
                 val_s, test_s = _fit_baseline_mlp(
                     tf, x_plain[tr], y[tr], x_plain[va], y[va], x_plain[te], fold_seed
                 )
+            elif name == "CNN":
+                val_s, test_s = _fit_baseline_cnn(
+                    tf,
+                    X_raw[tr][..., None],
+                    y[tr],
+                    X_raw[va][..., None],
+                    y[va],
+                    X_raw[te][..., None],
+                    fold_seed,
+                )
+            elif name in ("CNN_2D", "BrainNetCNN"):
+                arch = "cnn_2d" if name == "CNN_2D" else "brainnet"
+                mats, _, _ = prepare_cnn_inputs(
+                    x_plain, tr, arch=arch, reorder_rois=c_cfg.reorder_rois
+                )
+                val_s, test_s = fit_predict_cnn_ensemble(
+                    tf, arch, mats[tr], y[tr], mats[va], y[va], mats[te], fold_seed, c_cfg,
+                    name=name,
+                )
             else:
                 feats = x_plain if name == "MLP_v2" else x_site
                 edges = select_top_k_edges(feats[tr], y[tr], cfg.top_k)
@@ -170,11 +229,12 @@ def run_cv(
                     tf, xf, yf, feats[va][:, edges], y[va], feats[te][:, edges], fold_seed, cfg
                 )
 
+            is_prob = name.startswith(("MLP", "CNN", "BrainNet"))
             thr = best_threshold(
-                y[va], val_s, bounds=(0.25, 0.75) if name.startswith("MLP") else None
+                y[va], val_s, bounds=(0.25, 0.75) if is_prob else None
             )
             tuned = binary_metrics(y[te], test_s, thr)
-            default = binary_metrics(y[te], test_s, 0.5 if name.startswith("MLP") else 0.0)
+            default = binary_metrics(y[te], test_s, 0.5 if is_prob else 0.0)
             rows.append({
                 "fold": fold, "repeat": fold // n_splits, "model": name, **tuned,
                 "train_auc": train_auc,
@@ -208,7 +268,7 @@ def run_cv(
                         "t_vs_ref": t, "p_vs_ref": p})
         summary.append(row)
     summary_df = pd.DataFrame(summary)
-    summary_df.to_csv(output_dir / "cv_summary.csv", index=False)
+    summary_df.to_csv(output_dir / f"{prefix}cv_summary.csv", index=False)
     print(f"\nReference model for paired tests: {ref}")
     show = summary_df[["model", "auc_mean", "auc_std", "train_auc_mean",
                        "accuracy_default_thr_mean", "macro_f1_default_thr_mean",

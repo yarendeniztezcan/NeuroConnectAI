@@ -39,12 +39,12 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_train = subparsers.add_parser(
         "train",
-        help="Train Dummy, SVM, SVM_v2, MLP, MLP_v2, MLP_no_dropout, PCA_MLP, and CNN models.",
+        help="Train Dummy, SVM, SVM_v2, MLP, MLP_v2, MLP_no_dropout, PCA_MLP, CNN, CNN_2D, and BrainNetCNN.",
     )
     p_train.add_argument("--epochs", type=int, default=100)
     p_train.add_argument("--batch-size", type=int, default=32)
     p_train.add_argument(
-        "--skip-cnn", action="store_true", help="Skip the slow CNN (much faster on CPU)."
+        "--skip-cnn", action="store_true", help="Skip the slow CNN models (much faster on CPU)."
     )
     p_train.add_argument(
         "--svm-only",
@@ -63,12 +63,20 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_cv.add_argument("--splits", type=int, default=5)
     p_cv.add_argument("--repeats", type=int, default=3)
-    p_cv.add_argument("--members", type=int, default=3, help="Ensemble size of MLP_v2 per fold.")
+    p_cv.add_argument(
+        "--members", type=int, default=3, help="Ensemble size of MLP_v2 / CNN models per fold."
+    )
     p_cv.add_argument(
         "--models",
         nargs="+",
         default=None,
-        help="Subset of: SVM SVM_v2 SVM_v2_site LogReg MLP MLP_v2 MLP_v2_site MLP_v2_site_aug",
+        help="Subset of: SVM SVM_v2 SVM_v2_site LogReg MLP MLP_v2 MLP_v2_site MLP_v2_site_aug CNN CNN_2D BrainNetCNN",
+    )
+    p_cv.add_argument(
+        "--prefix",
+        type=str,
+        default="",
+        help="Optional filename prefix for CV outputs (e.g. 'cnn_').",
     )
 
     p_svm_diag = subparsers.add_parser(
@@ -84,6 +92,18 @@ def build_parser() -> argparse.ArgumentParser:
         help="Compute bootstrap ROC-AUC CIs, p-values, ROC curves, and confusion matrices.",
     )
     p_eval.add_argument("--bootstrap", type=int, default=2000)
+    p_eval.add_argument(
+        "--prefix",
+        type=str,
+        default="",
+        help="Optional filename prefix for evaluation outputs (e.g. 'cnn_').",
+    )
+    p_eval.add_argument(
+        "--models",
+        nargs="+",
+        default=None,
+        help="Optional subset of models to evaluate.",
+    )
 
     subparsers.add_parser(
         "site-test",
@@ -95,6 +115,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="Generate group difference map, gradient x input attribution, and connectogram.",
     )
     p_viz.add_argument("--top-k", type=int, default=20)
+
+    p_cnn_exp = subparsers.add_parser(
+        "cnn-explain",
+        help="Compute validation-set gradient x input edge attribution for a saved CNN ensemble.",
+    )
+    p_cnn_exp.add_argument("--model", type=str, default="BrainNetCNN")
+    p_cnn_exp.add_argument("--top-k", type=int, default=20)
+    p_cnn_exp.add_argument("--prefix", type=str, default="cnn_")
 
     p_all = subparsers.add_parser(
         "run-all",
@@ -140,6 +168,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             n_repeats=args.repeats,
             n_members=args.members,
             models=tuple(args.models) if args.models else None,
+            prefix=args.prefix,
         )
     elif args.command == "svm-diagnostics":
         from neuroconnect.svm import run_svm_diagnostics
@@ -152,7 +181,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     elif args.command == "evaluate":
         from neuroconnect.evaluate import run_evaluate
 
-        run_evaluate(n_bootstrap=args.bootstrap)
+        run_evaluate(
+            n_bootstrap=args.bootstrap,
+            prefix=args.prefix,
+            models=tuple(args.models) if args.models else None,
+        )
     elif args.command == "site-test":
         from neuroconnect.site_test import run_site_test
 
@@ -161,6 +194,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         from neuroconnect.visualize import run_visualize
 
         run_visualize(top_k=args.top_k)
+    elif args.command == "cnn-explain":
+        from neuroconnect.cnn import run_cnn_explainability
+        from neuroconnect.config import DATASET_PATH, MODELS_DIR, VIZ_DIR
+
+        run_cnn_explainability(
+            dataset_path=DATASET_PATH,
+            models_dir=MODELS_DIR,
+            viz_dir=VIZ_DIR,
+            model_name=args.model,
+            top_k=args.top_k,
+            prefix=args.prefix,
+        )
     elif args.command == "run-all":
         from neuroconnect.augment import run_augment
         from neuroconnect.evaluate import run_evaluate
